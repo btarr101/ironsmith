@@ -547,7 +547,11 @@ fn preview_fixed_taps(
         || !game.effect_store.mana_spend_effects.permissions.is_empty()
         || !game.player(request.payer)?.restricted_mana.is_empty()
         || !game.continuous_state_is_clean()
-        || game.mana_activation_may_change_derived_state()
+        || (game.mana_activation_may_change_derived_state()
+            && sequence.iter().any(|choice| {
+                !crate::game_loop::mana_ability_is_undo_safe(game, choice.source, choice.ability_index)
+                    || game.mana_activation_may_change_derived_state_of(choice.source)
+            }))
         || super::sources::has_potential_mana_triggers(game, &DerivedGameView::new(game))
         || super::sources::has_mana_modifying_replacements(game)
     {
@@ -649,7 +653,7 @@ fn preview_fixed_taps(
                 );
             }
         })?;
-        if !staged.retain_continuous_state_after_mana_activation() {
+        if !staged.retain_continuous_state_after_mana_activation_of(choice.source) {
             return None;
         }
         let after = staged.player(request.payer)?.mana_pool.clone();

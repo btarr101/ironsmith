@@ -347,12 +347,92 @@ pub fn check_mana_payment(
     game: &GameState,
     request: &ManaPaymentRequest,
 ) -> Result<(), ManaPaymentFailure> {
+    // Menus ask the same existence question about an unchanged world many times: every payment
+    // route of one menu, and every window until something the payment reads changes. Only
+    // definite answers are kept; `IRONSMITH_MEMO_AUDIT=1` re-plans every hit and reports a
+    // disagreement.
+    let key = payment_check_memo_key(game, request);
+    if let Some(payable) = PAYMENT_CHECK_MEMO.with(|memo| memo.borrow().get(&key).copied()) {
+        if payment_check_memo_audit() {
+            let fresh = check_mana_payment_uncached(game, request);
+            if fresh.is_ok() != payable {
+                eprintln!(
+                    "MEMOAUDIT mismatch source={:?} cached={payable} fresh={:?} cost={:?}",
+                    game.object(request.source).map(|object| object.name.to_string()),
+                    fresh,
+                    request.cost,
+                );
+            }
+            return fresh;
+        }
+        return if payable { Ok(()) } else { Err(ManaPaymentFailure::NoLegalPlan) };
+    }
+    let result = check_mana_payment_uncached(game, request);
+    let definite = match &result {
+        Ok(()) => Some(true),
+        Err(ManaPaymentFailure::NoLegalPlan) => Some(false),
+        Err(_) => None,
+    };
+    if let Some(payable) = definite {
+        PAYMENT_CHECK_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if memo.len() >= 8192 {
+                memo.clear();
+            }
+            memo.insert(key, payable);
+        });
+    }
+    result
+}
+
+fn check_mana_payment_uncached(
+    game: &GameState,
+    request: &ManaPaymentRequest,
+) -> Result<(), ManaPaymentFailure> {
     ManaPaymentPlanner {
         lazy_candidates: true,
         ..Default::default()
     }
     .first_plan(game, request)
     .map(|_| ())
+}
+
+thread_local! {
+    static PAYMENT_CHECK_MEMO: std::cell::RefCell<std::collections::HashMap<(u64, u64, u8), bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn payment_check_memo_audit() -> bool {
+    static AUDIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AUDIT.get_or_init(|| std::env::var_os("IRONSMITH_MEMO_AUDIT").is_some())
+}
+
+/// The payment world (`payment_world_fingerprint`, read without recording tapped-state reads),
+/// the request, and this thread's menu policies, which steer the search.
+fn payment_check_memo_key(game: &GameState, request: &ManaPaymentRequest) -> (u64, u64, u8) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    game.mutation_revision_for_fingerprint().hash(&mut hasher);
+    game.effect_store.continuous_effects.revision().hash(&mut hasher);
+    game.continuous_context_revision().hash(&mut hasher);
+    game.turn.turn_number.hash(&mut hasher);
+    format!("{:?}{:?}{:?}{:?}", game.turn.phase, game.turn.step, game.turn.active_player, game.turn.priority_player)
+        .hash(&mut hasher);
+    for player in game.players.iter() {
+        player.id.hash(&mut hasher);
+        player.life.hash(&mut hasher);
+        format!("{:?}{:?}", player.mana_pool, player.restricted_mana).hash(&mut hasher);
+        player.hand.len().hash(&mut hasher);
+    }
+    for &id in game.battlefield.iter() {
+        id.hash(&mut hasher);
+        game.is_tapped_for_capture(id).hash(&mut hasher);
+    }
+    game.stack.len().hash(&mut hasher);
+    game.effect_store.pending_trigger_events.len().hash(&mut hasher);
+    let policy = u8::from(crate::game_loop::priority_analysis_bounded())
+        | u8::from(crate::game_loop::priority_analysis_deferred()) << 1;
+    (hasher.finish(), request_hash(request), policy)
 }
 
 /// Scratch-only inventory evaluation. A failed probe is unknown, never an
@@ -1366,6 +1446,16 @@ fn remaining_mana_is_unpayable(game: &GameState, request: &ManaPaymentRequest) -
         return false;
     }
     if !every_mana_ability_is_single_use(game, request, &view) {
+        // Conditional or restricted `{T}` abilities make the inventory below unsafe, but the net
+        // quantity bound counts every mana ability whether or not it is legal now, and it rejects
+        // any ability without a tap cost itself.
+        if net_quantity_bound_applies(game, request, &view)
+            && net_production_is_insufficient(game, request, &view)
+        {
+            crate::perf::tier("neg", "veto:net-qty");
+            audit_net_quantity_veto(game, request);
+            return true;
+        }
         crate::perf::tier("neg", "decline:multi-use");
         return false;
     }
@@ -1380,6 +1470,16 @@ fn remaining_mana_is_unpayable(game: &GameState, request: &ManaPaymentRequest) -
         || request.cost.has_waterbend_obligation()
         || crate::decision::payment_requires_stateful_sources(game, request.payer, &view)
     {
+        // Sources whose mana abilities have mana costs (signets, filter lands) are what make this
+        // case "stateful". A quantity bound that charges each converter its input still applies,
+        // and it never re-enters the planner.
+        if net_quantity_bound_applies(game, request, &view)
+            && net_production_is_insufficient(game, request, &view)
+        {
+            crate::perf::tier("neg", "veto:net-qty");
+            audit_net_quantity_veto(game, request);
+            return true;
+        }
         crate::perf::tier("neg", "decline:restricted-or-stateful");
         return false;
     }
@@ -1493,6 +1593,256 @@ fn tap_only_reserved_sources(
 /// each fixed tap producer contributes its largest output once. Unknown state
 /// changes keep the full search. In particular, paying life must not uncover
 /// another ability, change production, or cause immediate extra mana.
+/// `IRONSMITH_BOUND_AUDIT`: run the full search behind every net-quantity veto and report a payment
+/// it finds, which would mean the veto refused a payable cost.
+fn audit_net_quantity_veto(game: &GameState, request: &ManaPaymentRequest) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static AUDIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*AUDIT.get_or_init(|| std::env::var_os("IRONSMITH_BOUND_AUDIT").is_some()) {
+            return;
+        }
+        thread_local! {
+            static AUDITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if AUDITING.with(|auditing| auditing.replace(true)) {
+            return;
+        }
+        let found = ManaPaymentPlanner { skip_affordability_gate: true, lazy_candidates: true, ..Default::default() }
+            .first_plan(game, request)
+            .is_ok();
+        AUDITING.with(|auditing| auditing.set(false));
+        if found {
+            eprintln!("BOUNDAUDIT unsound net-quantity veto: {request:?}");
+        } else {
+            eprintln!("BOUNDAUDIT confirmed net-quantity veto");
+        }
+    }
+}
+
+/// Minimum mana units that can pay `pips` (life-payable symbols count zero), or `None` for X.
+fn minimum_mana_units(pips: &[Vec<ManaSymbol>], life_free: impl Fn(ManaSymbol) -> bool) -> Option<u64> {
+    pips.iter().try_fold(0u64, |total, pip| {
+        let units = pip
+            .iter()
+            .filter_map(|symbol| match symbol {
+                ManaSymbol::Life(_) => Some(0),
+                symbol if life_free(*symbol) => Some(0),
+                ManaSymbol::Generic(amount) => Some(u64::from(*amount)),
+                ManaSymbol::X => None,
+                _ => Some(1),
+            })
+            .min()?;
+        Some(total.saturating_add(units))
+    })
+}
+
+/// Negative-only quantity bound for payments that may use mana converters: sources whose mana
+/// abilities tap them and also cost mana (signets, filter lands). Each untapped source adds at most
+/// its best ability's output minus that ability's mana input, so the pool plus those net gains bounds
+/// every payment the search could find. Callers have already excluded mana triggers, mana-modifying
+/// replacements, keyword resources and abilities usable more than once; anything else this bound
+/// cannot read (variable output, choices, extra effects, untap or dynamic costs, activation cost
+/// modifiers or alternatives, restricted pools) leaves the answer to the full search.
+fn net_production_is_insufficient(
+    game: &GameState,
+    request: &ManaPaymentRequest,
+    view: &DerivedGameView<'_>,
+) -> bool {
+    use super::program::ManaProduction;
+    use crate::effect::Value;
+    fn symbol_units(symbols: &[ManaSymbol]) -> Option<u64> {
+        symbols
+            .iter()
+            .all(|symbol| {
+                matches!(
+                    symbol,
+                    ManaSymbol::White
+                        | ManaSymbol::Blue
+                        | ManaSymbol::Black
+                        | ManaSymbol::Red
+                        | ManaSymbol::Green
+                        | ManaSymbol::Colorless
+                )
+            })
+            .then_some(symbols.len() as u64)
+    }
+    fn fixed_units(production: ManaProduction<'_>) -> Option<u64> {
+        match production {
+            ManaProduction::Fixed { symbols, .. } => symbol_units(symbols),
+            ManaProduction::Repeated { symbols, amount: Value::Fixed(amount), .. } => {
+                Some(symbol_units(symbols)?.saturating_mul((*amount).max(0) as u64))
+            }
+            ManaProduction::ChooseColors { amount: Value::Fixed(amount), .. }
+            | ManaProduction::ChosenColor { amount: Value::Fixed(amount), .. }
+            | ManaProduction::CommanderIdentity { amount: Value::Fixed(amount), .. }
+            | ManaProduction::DraftChosenColors { amount: Value::Fixed(amount), .. }
+            | ManaProduction::DeckChosenColors { amount: Value::Fixed(amount), .. }
+            | ManaProduction::LandProducedTypes { amount: Value::Fixed(amount), .. }
+            | ManaProduction::NotedType { use_noted_amount: false, amount: Value::Fixed(amount), .. } => {
+                Some((*amount).max(0) as u64)
+            }
+            _ => None,
+        }
+    }
+    let Some(player) = game.player(request.payer) else {
+        return false;
+    };
+    if !player.restricted_mana.is_empty()
+        || game.has_uncontrolled_land_mana_permission(request.payer)
+        || super::sources::has_live_activation_alternatives(game, None)
+        || view.has_activated_ability_cost_modifiers()
+        || !game.effect_store.granted_mana_abilities.is_empty()
+    {
+        return false;
+    }
+    let pips = mana_payment_expanded_pips(game, request);
+    let Some(minimum) = minimum_mana_units(&pips, |symbol| request.life_payments.life_for(symbol).is_some()) else {
+        return false;
+    };
+    let pool = &player.mana_pool;
+    // Per mana type (W, U, B, R, G, C): pips that only that type can pay, against the pool plus the
+    // most of that type each untapped source could add. Over-counting supply keeps this a bound.
+    let mut supply = [pool.white, pool.blue, pool.black, pool.red, pool.green, pool.colorless].map(u64::from);
+    let mut needed = [0u64; 6];
+    for pip in &pips {
+        if let [symbol] = pip.as_slice()
+            && let Some(slot) = mana_type_slot(*symbol)
+            && request.life_payments.life_for(*symbol).is_none()
+        {
+            needed[slot] += 1;
+        }
+    }
+    let mut available = supply.iter().sum::<u64>();
+    let short = |available: u64, supply: &[u64; 6]| {
+        available < minimum || needed.iter().zip(supply).any(|(need, have)| need > have)
+    };
+    if !short(available, &supply) {
+        return false;
+    }
+    if !request.allow_mana_abilities {
+        return true;
+    }
+    let analysis = view.simple_battlefield_mana_analysis(request.payer);
+    for &source in analysis.mana_source_ids() {
+        if game.is_tapped(source) || request.reserved_tap_sources.contains(&source) {
+            continue;
+        }
+        let Some(abilities) = view.abilities_rc(source) else {
+            return false;
+        };
+        let mut largest = 0u64;
+        let mut best_types = [0u64; 6];
+        for &index in analysis.mana_ability_indices_for(source) {
+            let Some(AbilityKind::Activated(activated)) = abilities.get(index).map(|ability| &ability.kind) else {
+                return false;
+            };
+            let Some(costs) = activated.mana_cost.as_all() else {
+                return false;
+            };
+            if !costs.iter().any(|cost| cost.requires_tap())
+                || !activated.choices.is_empty()
+                || activated.effects.segments.iter().any(|segment| !segment.self_replacements.is_empty())
+            {
+                return false;
+            }
+            let mut input = 0u64;
+            for cost in costs.iter() {
+                if cost.requires_untap() || cost.dynamic_mana_cost_ref().is_some() {
+                    return false;
+                }
+                if let Some(mana) = cost.mana_cost_ref() {
+                    let Some(units) = minimum_mana_units(mana.pips(), |_| false) else {
+                        return false;
+                    };
+                    input = input.saturating_add(units);
+                }
+                // Every other cost (tapping, sacrificing or exiling other permanents, life, discards,
+                // counters) only spends resources. With mana triggers and mana-modifying
+                // replacements excluded, paying it cannot add mana, so charging nothing for it
+                // over-counts supply and keeps the bound.
+            }
+            let Some(mut output) = activated.mana_output.as_ref().map_or(Some(0), |symbols| symbol_units(symbols)) else {
+                return false;
+            };
+            let mut types = [0u64; 6];
+            for symbol in activated.mana_output.iter().flatten() {
+                if let Some(slot) = mana_type_slot(*symbol) {
+                    types[slot] += 1;
+                }
+            }
+            for effect in activated.effects.iter() {
+                let units = match effect.mana_production() {
+                    Some(production) => {
+                        let units = fixed_units(production);
+                        match (production, units) {
+                            (ManaProduction::Fixed { symbols, .. }, Some(_)) => symbols
+                                .iter()
+                                .filter_map(|symbol| mana_type_slot(*symbol))
+                                .for_each(|slot| types[slot] += 1),
+                            (ManaProduction::Repeated { symbols, .. }, Some(units)) => {
+                                let times = units / (symbols.len().max(1) as u64);
+                                symbols
+                                    .iter()
+                                    .filter_map(|symbol| mana_type_slot(*symbol))
+                                    .for_each(|slot| types[slot] += times)
+                            }
+                            // A choice of types: count every unit as any type.
+                            (_, Some(units)) => types.iter_mut().for_each(|slot| *slot += units),
+                            (_, None) => {}
+                        }
+                        units
+                    }
+                    // Painlands and talismans damage their controller. With mana triggers and
+                    // replacements already ruled out, damage and life loss cannot add mana.
+                    None if effect.downcast_ref::<crate::effects::DealDamageEffect>().is_some()
+                        || effect.downcast_ref::<crate::effects::LoseLifeEffect>().is_some() =>
+                    {
+                        Some(0)
+                    }
+                    None => None,
+                };
+                let Some(units) = units else {
+                    return false;
+                };
+                output = output.saturating_add(units);
+            }
+            largest = largest.max(output.saturating_sub(input));
+            for (best, produced) in best_types.iter_mut().zip(types) {
+                *best = (*best).max(produced);
+            }
+        }
+        available = available.saturating_add(largest);
+        for (have, best) in supply.iter_mut().zip(best_types) {
+            *have = have.saturating_add(best);
+        }
+    }
+    short(available, &supply)
+}
+
+/// Spending restrictions and waterbend obligations need per-unit provenance, which a quantity
+/// count cannot see. The bound reads abilities and outputs from the current derived state; mana
+/// triggers, mana-modifying replacements and granted mana abilities are excluded by the callers and
+/// by `net_production_is_insufficient`. `IRONSMITH_BOUND_AUDIT` re-checks every veto with the full
+/// planner.
+fn net_quantity_bound_applies(game: &GameState, request: &ManaPaymentRequest, view: &DerivedGameView<'_>) -> bool {
+    let _ = (game, view);
+    request.cost.spending_restrictions().is_empty() && !request.cost.has_waterbend_obligation()
+}
+
+fn mana_type_slot(symbol: ManaSymbol) -> Option<usize> {
+    match symbol {
+        ManaSymbol::White => Some(0),
+        ManaSymbol::Blue => Some(1),
+        ManaSymbol::Black => Some(2),
+        ManaSymbol::Red => Some(3),
+        ManaSymbol::Green => Some(4),
+        ManaSymbol::Colorless => Some(5),
+        _ => None,
+    }
+}
+
+
 fn finite_fixed_production_is_insufficient(
     game: &GameState,
     request: &ManaPaymentRequest,
@@ -3069,7 +3419,7 @@ pub(super) fn prepare_owned_activation(
                 choice.source,
                 choice.ability_index,
             )
-            && !staged.mana_activation_may_change_derived_state();
+            && !staged.mana_activation_may_change_derived_state_of(choice.source);
     // Search-state equivalence is stricter than characteristic-cache reuse:
     // fixed mana triggers still record trigger history and pending ordinary
     // triggers, but their immediate effects only add mana. The reviewed source
@@ -3088,7 +3438,7 @@ pub(super) fn prepare_owned_activation(
     .with_pool_only_payment();
     // A merge-safe activation changes nothing a continuous effect observes,
     // so the board need not be rederived between its steps either.
-    let held = retainable && merge_safe && staged.hold_continuous_state_for_mana_activation();
+    let held = retainable && merge_safe && staged.hold_continuous_state_for_mana_activation(choice.source);
     let activated = activate_with_mana_witnesses(
         &mut staged,
         request,
@@ -3113,7 +3463,8 @@ pub(super) fn prepare_owned_activation(
     if !decision_maker.stored_colors_consumed() {
         return None;
     }
-    let retained = retainable && staged.retain_continuous_state_after_mana_activation();
+    // `retainable` implies a merge-safe or projected activation, both `{T}`-only.
+    let retained = retainable && staged.retain_continuous_state_after_mana_activation_of(choice.source);
     if retained {
         debug_check_retained_state(&staged, choice.source);
     }
@@ -4041,7 +4392,11 @@ fn collapse_interchangeable_choices(
     // represented by the compact state model.
     if super::sources::has_potential_mana_triggers(game, view)
         || !game.effect_store.replacement_effects.effects().is_empty()
-        || game.mana_activation_may_change_derived_state()
+        || (game.mana_activation_may_change_derived_state()
+            && choices.iter().any(|choice| {
+                !crate::game_loop::mana_ability_is_undo_safe(game, choice.source, choice.ability_index)
+                    || game.mana_activation_may_change_derived_state_of(choice.source)
+            }))
         || !every_mana_ability_is_used_at_most_once(game, request, view)
     {
         return choices;

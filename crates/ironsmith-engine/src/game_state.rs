@@ -1882,6 +1882,14 @@ struct RuntimeCacheState {
     /// state. While false, no retained derived result depends on which
     /// permanents are tapped, so a tap or untap only invalidates the object.
     derived_state_read_tapped: Cell<bool>,
+    /// The permanents whose tapped state those reads observed. A tap of any
+    /// other permanent cannot change a retained result.
+    derived_tapped_read_ids: RefCell<HashSet<ObjectId>>,
+    /// `derived_tapped_read_ids` recorded before the global invalidations
+    /// since the last clean state (pairs with `derived_tap_reads_before_dirty`).
+    derived_tapped_read_ids_before_dirty: RefCell<HashSet<ObjectId>>,
+    /// The source whose mana activation the current hold covers.
+    continuous_state_hold_source: Cell<Option<ObjectId>>,
     /// Mana-pool reads made by the same cached derivations. A mana-only
     /// mutation cannot affect them when this is false. Do not use this for
     /// a whole activation, which can also change tapping and event history.
@@ -1971,6 +1979,11 @@ impl Clone for RuntimeCacheState {
             // A clone taken inside a derivation is not itself inside one.
             derived_tap_read_depth: Cell::new(0),
             derived_state_read_tapped: Cell::new(self.derived_state_read_tapped.get()),
+            derived_tapped_read_ids: RefCell::new(self.derived_tapped_read_ids.borrow().clone()),
+            derived_tapped_read_ids_before_dirty: RefCell::new(
+                self.derived_tapped_read_ids_before_dirty.borrow().clone(),
+            ),
+            continuous_state_hold_source: Cell::new(None),
             derived_state_read_mana: Cell::new(self.derived_state_read_mana.get()),
             mana_sensitivity_prewarmed: Cell::new(self.mana_sensitivity_prewarmed.get()),
             derived_tap_reads_before_dirty: Cell::new(self.derived_tap_reads_before_dirty.get()),
@@ -2040,6 +2053,9 @@ impl RuntimeCacheState {
             cant_update_deferral: Cell::new(None),
             derived_tap_read_depth: Cell::new(0),
             derived_state_read_tapped: Cell::new(false),
+            derived_tapped_read_ids: RefCell::new(HashSet::new()),
+            derived_tapped_read_ids_before_dirty: RefCell::new(HashSet::new()),
+            continuous_state_hold_source: Cell::new(None),
             derived_state_read_mana: Cell::new(false),
             mana_sensitivity_prewarmed: Cell::new(None),
             derived_tap_reads_before_dirty: Cell::new(false),
@@ -8142,10 +8158,24 @@ impl GameState {
         crate::incremental::exit_derived_reads();
     }
 
-    pub(crate) fn note_tapped_state_read(&self) {
+    pub(crate) fn note_tapped_state_read(&self, id: ObjectId) {
         if self.runtime_cache.derived_tap_read_depth.get() > 0 {
             self.runtime_cache.derived_state_read_tapped.set(true);
+            self.runtime_cache.derived_tapped_read_ids.borrow_mut().insert(id);
         }
+    }
+
+    /// Whether a retained derivation read the tapped state of `id`. Every
+    /// tapped read records its object (`note_tapped_state_read`), so a tap of
+    /// a permanent outside this set cannot change any retained result.
+    pub(crate) fn derived_state_read_tapped_of(&self, id: ObjectId) -> bool {
+        self.derived_state_read_tapped()
+            && self.runtime_cache.derived_tapped_read_ids.borrow().contains(&id)
+    }
+
+    fn derived_tap_reads_before_dirty_of(&self, id: ObjectId) -> bool {
+        self.runtime_cache.derived_tap_reads_before_dirty.get()
+            && self.runtime_cache.derived_tapped_read_ids_before_dirty.borrow().contains(&id)
     }
 
     /// Whether a derivation retained since the last global invalidation read
@@ -8204,6 +8234,8 @@ impl GameState {
         if self.runtime_cache.derived_tap_read_depth.get() == 0 {
             let before = &self.runtime_cache.derived_tap_reads_before_dirty;
             before.set(before.get() | self.runtime_cache.derived_state_read_tapped.replace(false));
+            let ids = std::mem::take(&mut *self.runtime_cache.derived_tapped_read_ids.borrow_mut());
+            self.runtime_cache.derived_tapped_read_ids_before_dirty.borrow_mut().extend(ids);
             let before = &self.runtime_cache.derived_mana_reads_before_dirty;
             before.set(before.get() | self.runtime_cache.derived_state_read_mana.replace(false));
             let before = &self.runtime_cache.derived_life_reads_before_dirty;
@@ -8515,6 +8547,7 @@ impl GameState {
         // Static effects were just regenerated and the characteristics cache
         // was cleared by the invalidation, so earlier reads are gone.
         self.runtime_cache.derived_tap_reads_before_dirty.set(false);
+        self.runtime_cache.derived_tapped_read_ids_before_dirty.borrow_mut().clear();
         self.runtime_cache.derived_mana_reads_before_dirty.set(false);
         self.runtime_cache.derived_life_reads_before_dirty.set(false);
         self.runtime_cache.derived_stack_reads_before_dirty.set(false);
@@ -8938,15 +8971,16 @@ impl GameState {
     /// holding nothing, unless the state is clean and no retained derivation
     /// read tapped state or a mana pool. Pair with
     /// `release_continuous_state_hold`.
-    pub(crate) fn hold_continuous_state_for_mana_activation(&self) -> bool {
+    pub(crate) fn hold_continuous_state_for_mana_activation(&self, source: ObjectId) -> bool {
         if !self.continuous_state_is_clean()
-            || self.derived_state_read_tapped()
+            || self.derived_state_read_tapped_of(source)
             || self.runtime_cache.derived_state_read_mana.get()
-            || self.mana_activation_may_change_derived_state()
+            || self.mana_activation_may_change_derived_state_of(source)
         {
             return false;
         }
         self.runtime_cache.continuous_state_hold.set(true);
+        self.runtime_cache.continuous_state_hold_source.set(Some(source));
         true
     }
 
@@ -9011,6 +9045,21 @@ impl GameState {
         true
     }
 
+    /// `mana_activation_may_change_derived_state` for an activation that taps
+    /// only `source` (a `{T}`-only cost): a retained derivation that read the
+    /// tapped state of other permanents only cannot change.
+    pub(crate) fn mana_activation_may_change_derived_state_of(&self, source: ObjectId) -> bool {
+        if !self.continuous_effects_are_tap_sensitive() {
+            return false;
+        }
+        if exact_mana_sensitivity_disabled() || !self.derive_every_object_once() {
+            return true;
+        }
+        self.derived_state_read_tapped_of(source)
+            || self.runtime_cache.derived_state_read_mana.get()
+            || self.effects_in_force_may_read_activation_records()
+    }
+
     pub(crate) fn mana_activation_may_change_derived_state(&self) -> bool {
         if !self.continuous_effects_are_tap_sensitive() {
             return false;
@@ -9035,7 +9084,11 @@ impl GameState {
             != self.effect_store.continuous_effects.revision()
             || !self.cached_continuous_turn_state_matches_current()
             // A derivation made during the hold saw the activation half done.
-            || self.derived_state_read_tapped()
+            // Only the held source was tapped, so only a read of it can be stale.
+            || self.runtime_cache.continuous_state_hold_source.take().map_or_else(
+                || self.derived_state_read_tapped(),
+                |source| self.derived_state_read_tapped_of(source),
+            )
             || self.runtime_cache.derived_state_read_mana.get()
         {
             self.mark_continuous_state_dirty();
@@ -9052,11 +9105,26 @@ impl GameState {
     /// The caller must have started from a clean state and must know the
     /// activation had no other game effect; see `mana_ability_is_undo_safe`.
     pub(crate) fn retain_continuous_state_after_mana_activation(&self) -> bool {
+        self.retain_continuous_state_after_mana_activation_inner(None)
+    }
+
+    /// `retain_continuous_state_after_mana_activation` for an activation that
+    /// tapped only `source`.
+    pub(crate) fn retain_continuous_state_after_mana_activation_of(&self, source: ObjectId) -> bool {
+        self.retain_continuous_state_after_mana_activation_inner(Some(source))
+    }
+
+    fn retain_continuous_state_after_mana_activation_inner(&self, source: Option<ObjectId>) -> bool {
         // Static rule evaluators can retain tapped-state dependencies without
         // generating a continuous effect (for example, a lasting designation
         // whose threshold has not yet been met). Do not erase that invalidation.
-        if self.derived_state_read_tapped()
-            || self.runtime_cache.derived_tap_reads_before_dirty.get()
+        let read_tapped = match source {
+            Some(source) => {
+                self.derived_state_read_tapped_of(source) || self.derived_tap_reads_before_dirty_of(source)
+            }
+            None => self.derived_state_read_tapped() || self.runtime_cache.derived_tap_reads_before_dirty.get(),
+        };
+        if read_tapped
             || (self.continuous_effects_are_tap_sensitive()
                 && (exact_mana_sensitivity_disabled()
                     || self.runtime_cache.derived_state_read_mana.get()
@@ -9080,6 +9148,8 @@ impl GameState {
         let before = self.runtime_cache.derived_tap_reads_before_dirty.replace(false);
         let read = &self.runtime_cache.derived_state_read_tapped;
         read.set(read.get() | before);
+        let ids = std::mem::take(&mut *self.runtime_cache.derived_tapped_read_ids_before_dirty.borrow_mut());
+        self.runtime_cache.derived_tapped_read_ids.borrow_mut().extend(ids);
         let before = self.runtime_cache.derived_mana_reads_before_dirty.replace(false);
         let read = &self.runtime_cache.derived_state_read_mana;
         read.set(read.get() | before);

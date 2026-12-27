@@ -22,6 +22,10 @@ pub(super) struct ManaSourceAnalysis<'a> {
     game: &'a GameState,
     has_mana_triggers: bool,
     projection_safe: bool,
+    /// Whether some mana activation could change derived state. When it
+    /// can, projection is still exact for a `{T}`-only source no retained
+    /// derivation observed (`mana_activation_may_change_derived_state_of`).
+    derived_state_may_change: bool,
     replacements: Option<super::replacement_program::CompiledManaReplacements>,
     branch_cache: std::cell::RefCell<
         std::collections::HashMap<
@@ -56,16 +60,25 @@ impl<'a> ManaSourceAnalysis<'a> {
         let projection_safe = (!has_mana_triggers
             || tap_mana_triggers_are_projectable(game, &view))
             && !view.has_activated_ability_cost_modifiers()
-            && !game.mana_activation_may_change_derived_state()
             && replacements.is_some();
+        let derived_state_may_change = game.mana_activation_may_change_derived_state();
         Self {
             view,
             game,
             has_mana_triggers,
             projection_safe,
+            derived_state_may_change,
             replacements,
             branch_cache: Default::default(),
         }
+    }
+
+    /// Projection only ever covers `{T}`-only activations (checked below),
+    /// which tap their own source and nothing else.
+    fn projection_safe_for(&self, source: crate::ids::ObjectId) -> bool {
+        self.projection_safe
+            && (!self.derived_state_may_change
+                || !self.game.mana_activation_may_change_derived_state_of(source))
     }
 
     pub fn project(&self, choice: &ActivationChoice) -> Option<ProjectedMana> {
@@ -105,7 +118,7 @@ impl<'a> ManaSourceAnalysis<'a> {
 
     fn expand_branches(&self, choice: &ActivationChoice) -> Option<Vec<ProjectedManaBranch>> {
         use crate::effects::mana::production_resolution::ResolvedManaOutput;
-        if !self.projection_safe || has_live_activation_alternatives(self.game,Some(choice.source)) {
+        if !self.projection_safe_for(choice.source) || has_live_activation_alternatives(self.game,Some(choice.source)) {
             return None;
         }
         let ability = self
@@ -288,7 +301,7 @@ impl<'a> ManaSourceAnalysis<'a> {
     }
 
     fn project_reviewed(&self, choice: &ActivationChoice) -> Option<ProjectedMana> {
-        if !self.projection_safe || has_live_activation_alternatives(self.game,Some(choice.source)) {
+        if !self.projection_safe_for(choice.source) || has_live_activation_alternatives(self.game,Some(choice.source)) {
             return None;
         }
         let abilities = self.view.abilities_rc(choice.source)?;

@@ -126,7 +126,7 @@ impl<'a> ObjectSubject<'a> {
         match self {
             Self::Live(object) => game.is_tapped(object.id),
             Self::Snapshot(snapshot) => {
-                game.note_tapped_state_read();
+                game.note_tapped_state_read(snapshot.object_id);
                 snapshot.tapped
             }
         }

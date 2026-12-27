@@ -4639,7 +4639,7 @@ impl GameState {
 
     /// Check if a permanent is tapped.
     pub fn is_tapped(&self, id: ObjectId) -> bool {
-        self.note_tapped_state_read();
+        self.note_tapped_state_read(id);
         self.battlefield_flags.tapped_permanents.contains(&id)
     }
 
@@ -4749,7 +4749,7 @@ impl GameState {
             && self
                 .object(id)
                 .is_some_and(|object| object.zone == Zone::Battlefield)
-            && !self.derived_state_read_tapped()
+            && !self.derived_state_read_tapped_of(id)
     }
 
     pub(crate) fn filter_reads_tapped_state_or_activation_history(

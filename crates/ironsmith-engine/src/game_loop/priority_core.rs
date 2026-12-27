@@ -276,6 +276,24 @@ fn advance_priority_unrecorded(
     ))
 }
 
+/// Decides, for this engine thread, which priority windows a player's controller always passes in.
+pub type PriorityMenuSkip = Box<dyn Fn(&GameState, PlayerId) -> bool>;
+
+thread_local! {
+    static PRIORITY_MENU_SKIP: std::cell::RefCell<Option<PriorityMenuSkip>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Presentation policy: in a window where `skip` returns true the player is offered only a pass,
+/// without enumerating the actions it would have been offered. Use it only for a controller that
+/// passes in those windows whatever its menu holds; the game is then unchanged.
+pub fn set_priority_menu_skip(skip: Option<PriorityMenuSkip>) {
+    PRIORITY_MENU_SKIP.with(|value| *value.borrow_mut() = skip);
+}
+
+fn priority_menu_skipped(game: &GameState, player: PlayerId) -> bool {
+    PRIORITY_MENU_SKIP.with(|value| value.borrow().as_ref().is_some_and(|skip| skip(game, player)))
+}
+
 thread_local! {
     static DEFER_PRIORITY_ANALYSIS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -517,6 +535,12 @@ pub fn priority_context(
     player: PlayerId,
 ) -> Result<crate::decisions::context::PriorityContext, GameLoopError> {
     game.try_all_continuous_effects_arc().map_err(crate::effects::ExecutionError::ContinuousDiscovery)?;
+    if priority_menu_skipped(game, player) {
+        // The player's controller passes in this window whatever it is offered, so the menu would
+        // never be read. A pass-only menu takes the ordinary automatic pass.
+        return Ok(crate::decisions::context::PriorityContext::new(game, player, vec![LegalAction::PassPriority])
+            .map_err(crate::effects::ExecutionError::ContinuousDiscovery)?);
+    }
     if priority_analysis_deferred() {
         let mut ctx = crate::decisions::context::PriorityContext::new(
             game, player,
