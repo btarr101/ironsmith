@@ -803,6 +803,21 @@ impl crate::effects::SimultaneousEffectProposal for TokenCopyProposal {
     }
 }
 
+/// Whether the copy source is chosen when the instruction resolves rather
+/// than announced as a target (CR 608.2d). Besides a non-target `WithCount`
+/// pool, this covers a bare non-target object filter such as "a nonlegendary
+/// enchantment you control", unless it references a source or tagged object.
+fn chooses_copy_source_on_resolution(target: &ChooseSpec) -> bool {
+    if target.is_target() {
+        return false;
+    }
+    crate::effects::composition::bounded_choice_pool(target).is_some()
+        || matches!(
+            target.base(),
+            ChooseSpec::Object(filter) if !filter.source && filter.tagged_constraints.is_empty()
+        )
+}
+
 fn execute_token_instruction(
     effect: &CreateTokenCopyEffect,
     game: &mut GameState,
@@ -810,9 +825,7 @@ fn execute_token_instruction(
 ) -> Result<crate::effects::CompletedEffectOutputs, ExecutionError> {
     // CR 608.2d: "a token that's a copy of a permanent you control" is a
     // choice made on resolution, not a target (CR 115.1).
-    if !effect.target.is_target()
-        && crate::effects::composition::bounded_choice_pool(&effect.target).is_some()
-    {
+    if chooses_copy_source_on_resolution(&effect.target) {
         let chosen =
             crate::effects::helpers::resolve_objects_for_effect(game, ctx, &effect.target)?;
         if ctx.decision_maker.awaiting_choice() {
@@ -1456,6 +1469,40 @@ mod tests {
         assert_eq!(
             game.object(ids[0]).expect("token exists").name,
             "Battlefield Form"
+        );
+    }
+
+    #[test]
+    fn non_target_object_copy_chooses_one_permanent_on_resolution() {
+        use crate::types::Supertype;
+        let mut game = setup_game();
+        let alice = PlayerId::from_index(0);
+        let source = game.new_object_id();
+        let eligible = CardDefinitionBuilder::new(CardId::new(), "Nonlegendary enchantment")
+            .card_types(vec![CardType::Enchantment])
+            .build();
+        let legendary = CardDefinitionBuilder::new(CardId::new(), "Legendary enchantment")
+            .card_types(vec![CardType::Enchantment])
+            .supertypes(vec![Supertype::Legendary])
+            .build();
+        game.create_object_from_definition(&eligible, alice, Zone::Battlefield);
+        game.create_object_from_definition(&legendary, alice, Zone::Battlefield);
+        let filter = ObjectFilter::default()
+            .with_type(CardType::Enchantment)
+            .without_supertype(Supertype::Legendary)
+            .you_control();
+        let effect = CreateTokenCopyEffect::one(ChooseSpec::Object(filter));
+        let mut ctx = ExecutionContext::new_default(source, alice);
+        let result = effect
+            .execute(&mut game, &mut ctx)
+            .expect("resolution-time choice creates one token copy");
+        let crate::effect::OutcomeValue::Objects(ids) = result.value else {
+            panic!("expected copied token");
+        };
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            game.object(ids[0]).expect("token exists").name,
+            "Nonlegendary enchantment"
         );
     }
 
